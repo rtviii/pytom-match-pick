@@ -1158,10 +1158,18 @@ class TestTMJob(unittest.TestCase):
             voxel_size=1.0,
             tomogram_mask=TEST_TOMOGRAM_MASK_EDGE,
         )
-        self.assertEqual(job.search_origin, [95 - overhang, 0, 30 - overhang])
+        # along x and y the mask with its overhang is smaller than the template, so
+        # the box is extended away from the side of the tomogram to fit the template
         self.assertEqual(
-            job.search_size, [5 + overhang, 3 + overhang, 20 + 2 * overhang]
+            job.search_origin, [TOMO_SHAPE[0] - TEMPLATE_SIZE, 0, 30 - overhang]
         )
+        self.assertEqual(
+            job.search_size, [TEMPLATE_SIZE, TEMPLATE_SIZE, 20 + 2 * overhang]
+        )
+        # and it can be searched
+        score, _ = job.start_job(0, return_volumes=True)
+        self.assertEqual(score.shape, tuple(job.search_size))
+        self.assertTrue(np.isfinite(score).all())
 
     def test_splitting_with_offsets(self):
         # check if subjobs have correct offsets for the main job,

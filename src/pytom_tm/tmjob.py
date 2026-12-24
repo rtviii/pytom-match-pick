@@ -33,7 +33,9 @@ def _mask_search_range(
     """Find the search range along an axis that is needed to score all the positions
     in a tomogram mask: the extent of the mask along the axis, extended on both sides
     by half the template size (the same overhang as used for splitting volumes) and
-    limited to the size of the tomogram.
+    limited to the size of the tomogram. A mask close to a side of the tomogram can
+    leave a range that is smaller than the template, which cannot be searched; the
+    range is then extended away from that side to the size of the template.
 
     Parameters
     ----------
@@ -54,10 +56,13 @@ def _mask_search_range(
     positions = np.flatnonzero(mask.any(axis=other_axes))
     # use template_size//2 (+1 for odd sizes)
     overhang = sum(divmod(template_size, 2))
-    return [
-        max(0, int(positions[0]) - overhang),
-        min(mask.shape[axis], int(positions[-1]) + 1 + overhang),
-    ]
+    size = mask.shape[axis]
+    start = max(0, int(positions[0]) - overhang)
+    end = min(size, int(positions[-1]) + 1 + overhang)
+    # the template needs to fit in the search volume
+    end = min(size, max(end, start + template_size))
+    start = max(0, min(start, end - template_size))
+    return [start, end]
 
 
 def _shrink_split_to_mask(
