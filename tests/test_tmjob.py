@@ -961,6 +961,108 @@ class TestTMJob(unittest.TestCase):
                 msg="a subvolume without tomogram mask values was not skipped",
             )
 
+    def test_splitting_shrinks_to_tomogram_mask(self):
+        # Only positions inside the tomogram mask need a score, so a subvolume is
+        # shrunk to the bounding box of the mask inside its unique data points,
+        # extended by the template overhang. The mask has values in
+        # [70:90, 15:35, 30:50], which this split cuts in two along y.
+        overhang = sum(divmod(TEMPLATE_SIZE, 2))
+        mask = read_mrc(TEST_EXTRACTION_MASK_INSIDE) > 0
+        job = self.job.copy()
+        job.tomogram_mask = TEST_EXTRACTION_MASK_INSIDE
+        sub_jobs = job.split_volume_search((2, 4, 1))
+        self.assertEqual(len(sub_jobs), 2)
+
+        covered = np.zeros(TOMO_SHAPE, dtype=int)
+        for sub_job in sub_jobs:
+            unique = tuple(
+                slice(start, start + step)
+                for start, step in zip(sub_job.whole_start, sub_job.sub_step)
+            )
+            covered[unique] += 1
+            for axis in range(3):
+                other_axes = tuple(i for i in range(3) if i != axis)
+                profile = mask[unique].any(axis=other_axes)
+                self.assertTrue(
+                    profile[0] and profile[-1],
+                    msg="unique data points of a subvolume should be the bounding box "
+                    "of the tomogram mask inside it",
+                )
+                # the data extends by the overhang on both sides of the unique data
+                # points (the mask is not close to a border of the tomogram)
+                self.assertEqual(sub_job.sub_start[axis], overhang)
+                self.assertEqual(
+                    sub_job.search_size[axis], sub_job.sub_step[axis] + 2 * overhang
+                )
+                self.assertEqual(
+                    sub_job.search_origin[axis] + sub_job.sub_start[axis],
+                    sub_job.whole_start[axis],
+                )
+        self.assertTrue(
+            np.all(covered[mask] == 1),
+            msg="every position in the tomogram mask should be unique to one subvolume",
+        )
+        self.assertEqual(
+            covered.sum(),
+            mask.sum(),
+            msg="the subvolumes should not score positions outside the bounding box "
+            "of the tomogram mask",
+        )
+
+        # the scores inside the mask should be the same as for the full tomogram
+        stats = [sub_job.start_job(0) for sub_job in sub_jobs]
+        score, angle = job.merge_sub_jobs(stats)
+        job.clear_filtered_tomogram()
+        self.assertEqual(score.shape, TOMO_SHAPE)
+        self.assertTrue(
+            np.all(np.isneginf(score[covered == 0])),
+            msg="positions outside the subvolumes should not have a score",
+        )
+        score_diff = np.abs(score - read_mrc(TEST_SCORES))[mask].max()
+        self.assertLess(
+            score_diff,
+            1e-4,
+            msg="scores inside the tomogram mask should not change when the "
+            "subvolumes are shrunk to the mask",
+        )
+        ind = np.unravel_index(score.argmax(), score.shape)
+        self.assertEqual(ANGLE_ID, angle[ind])
+        self.assertSequenceEqual(LOCATION, ind)
+
+        # statistics are over the positions that were searched, with the variance of
+        # each subvolume weighted by the size of its search
+        search_spaces = [s["search_space"] for s in stats]
+        self.assertEqual(
+            search_spaces,
+            [int(np.prod(sub_job.sub_step)) * job.n_rotations for sub_job in sub_jobs],
+        )
+        self.assertEqual(job.job_stats["search_space"], sum(search_spaces))
+        self.assertNotEqual(search_spaces[0], search_spaces[1])
+        self.assertAlmostEqual(
+            job.job_stats["variance"],
+            sum(s["variance"] * s["search_space"] for s in stats) / sum(search_spaces),
+            places=10,
+        )
+
+        # A subvolume at the border of the search volume has no data to extend into:
+        # the mask has values in [95:, :3, 30:50]
+        tomogram_mask_edge = np.zeros(TOMO_SHAPE, dtype=np.float32)
+        tomogram_mask_edge[95:, :3, 30:50] = 1
+        write_mrc(TEST_TOMOGRAM_MASK_EDGE, tomogram_mask_edge, 1.0)
+        job = self.job.copy()
+        job.tomogram_mask = TEST_TOMOGRAM_MASK_EDGE
+        sub_jobs = job.split_volume_search((2, 1, 1))
+        job.clear_filtered_tomogram()
+        self.assertEqual(len(sub_jobs), 1)
+        sub_job = sub_jobs[0]
+        self.assertEqual(sub_job.search_origin, (95 - overhang, 0, 30 - overhang))
+        self.assertEqual(
+            sub_job.search_size, (5 + overhang, 3 + overhang, 20 + 2 * overhang)
+        )
+        self.assertEqual(sub_job.whole_start, (95, 0, 30))
+        self.assertEqual(sub_job.sub_start, (overhang, 0, overhang))
+        self.assertEqual(sub_job.sub_step, (5, 3, 20))
+
     def test_tomogram_mask_search_box(self):
         # Without search ranges only the bounding box of the tomogram mask is
         # searched, extended by half the template size. The mask has values in

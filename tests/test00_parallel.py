@@ -161,6 +161,14 @@ class TestTMJob(unittest.TestCase):
             np.all(np.isneginf(score[: sub_job.whole_start[0]])),
             msg="the subvolume without tomogram mask values should not be searched",
         )
+        # the subvolume that is searched is shrunk to the tomogram mask
+        self.assertEqual(sub_job.whole_start, (70, 15, 30))
+        self.assertEqual(sub_job.sub_step, (20, 20, 20))
+        self.assertEqual(
+            np.isfinite(score).sum(),
+            20**3,
+            msg="only the bounding box of the tomogram mask should have scores",
+        )
         self.assertEqual(
             self.job.job_stats["search_space"],
             np.prod(sub_job.sub_step) * self.job.n_rotations,

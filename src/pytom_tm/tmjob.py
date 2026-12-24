@@ -60,6 +60,52 @@ def _mask_search_range(
     ]
 
 
+def _shrink_split_to_mask(
+    data_3D: tuple[tuple[tuple[int, int], tuple[int, int]], ...],
+    mask: npt.NDArray[bool],
+    overhang: tuple[int, int, int],
+) -> tuple[tuple[tuple[int, int], tuple[int, int]], ...]:
+    """Shrink a subvolume of a split search to the positions of interest in a tomogram
+    mask: the unique data points become the bounding box of the mask inside them, and
+    the data of the subvolume is that box extended by the overhang, without leaving
+    the data the subvolume had.
+
+    Parameters
+    ----------
+    data_3D: tuple[tuple[tuple[int, int], tuple[int, int]], ...]
+        for each axis the [start, end) of the data in the subvolume and the
+        [start, end) of its unique data points, as returned by
+        _determine_1D_fft_splits
+    mask: npt.NDArray[bool]
+        boolean array with the shape of the unique data points of the subvolume, True
+        for the positions of interest; should have at least one True value
+    overhang: tuple[int, int, int]
+        overhang needed between the unique data points and the end of the data,
+        along each axis
+
+    Returns
+    -------
+    data_3D: tuple[tuple[tuple[int, int], tuple[int, int]], ...]
+        the same description for the subvolume after shrinking
+    """
+    shrunk = []
+    for axis, ((data_start, data_end), (unique_start, _)) in enumerate(data_3D):
+        other_axes = tuple(i for i in range(mask.ndim) if i != axis)
+        positions = np.flatnonzero(mask.any(axis=other_axes))
+        new_unique = (
+            unique_start + int(positions[0]),
+            unique_start + int(positions[-1]) + 1,
+        )
+        # The data only ended closer than the overhang to the unique data points at
+        # the borders of the search volume, the same holds after shrinking
+        new_data = (
+            max(data_start, new_unique[0] - overhang[axis]),
+            min(data_end, new_unique[1] + overhang[axis]),
+        )
+        shrunk.append((new_data, new_unique))
+    return tuple(shrunk)
+
+
 def load_json_to_tmjob(
     file_name: pathlib.Path, load_for_extraction: bool = True
 ) -> TMJob:
@@ -372,7 +418,8 @@ class TMJob:
             interest. Along each axis without a search range (search_x, search_y,
             search_z) the search is restricted to the bounding box of the mask,
             extended by half the template size. When volume splitting tomograms, only
-            subjobs where any(mask > 0) will be generated
+            subjobs where any(mask > 0) will be generated, shrunk to the bounding box
+            of the mask > 0 inside them
         low_pass: Optional[float], default None
             optional low-pass filter (resolution in A) to apply to tomogram and template
         high_pass: Optional[float], default None
@@ -865,7 +912,10 @@ class TMJob:
         Finally, new_job.sub_start and new_job.sub_step, extract the score and angle map
         without the template overhang from the subvolume.
 
-        If self.tomogram_mask is set, we will skip subjobs where all(mask <= 0).
+        If self.tomogram_mask is set, we will skip subjobs where all(mask <= 0). The
+        other subjobs are shrunk to the bounding box of the mask > 0 inside their
+        unique data points (extended by the template overhang), as positions outside
+        the mask do not need a score. They keep a score of -inf in the merged maps.
 
         Parameters
         ----------
@@ -911,6 +961,23 @@ class TMJob:
             # Look at the comments in the new_job.attribute for the meaning of each
             # attribute
 
+            # check if this contains any of the unique data points are where
+            # tomo_mask > 0
+            if tomogram_mask is not None:
+                # the unique data points are relative to the search volume of this
+                # job, while the mask has the shape of the full tomogram
+                slices = [
+                    slice(offset + unique[0], offset + unique[1])
+                    for offset, (_, unique) in zip(self.search_origin, data_3D)
+                ]
+                unique_mask = tomogram_mask[*slices] > 0
+                if not np.any(unique_mask):
+                    # No non-masked unique data-points, skipping
+                    continue
+                # Only positions inside the mask need a score, the rest of the
+                # subvolume does not have to be searched
+                data_3D = _shrink_split_to_mask(data_3D, unique_mask, overhang)
+
             search_origin = tuple(
                 data_3D[d][0][0] + self.search_origin[d] for d in range(3)
             )
@@ -918,21 +985,6 @@ class TMJob:
             whole_start = tuple(dim_data[1][0] for dim_data in data_3D)
             sub_start = tuple(dim_data[1][0] - dim_data[0][0] for dim_data in data_3D)
             sub_step = tuple(dim_data[1][1] - dim_data[1][0] for dim_data in data_3D)
-
-            # check if this contains any of the unique data points are where
-            # tomo_mask > 0
-            if tomogram_mask is not None:
-                # whole_start is relative to the search volume of this job, while
-                # the mask has the shape of the full tomogram
-                slices = [
-                    slice(offset + start, offset + start + step)
-                    for offset, start, step in zip(
-                        self.search_origin, whole_start, sub_step
-                    )
-                ]
-                if np.all(tomogram_mask[*slices] <= 0):
-                    # No non-masked unique data-points, skipping
-                    continue
 
             new_job = self.copy()
             new_job.leader = self.job_key
@@ -985,7 +1037,11 @@ class TMJob:
 
         if stats is not None:
             search_space = sum([s["search_space"] for s in stats])
-            variance = sum([s["variance"] for s in stats]) / len(stats)
+            # sub jobs can differ in size (most of all subvolumes that were shrunk to
+            # a tomogram mask), so weight their variance by the size of their search
+            variance = (
+                sum([s["variance"] * s["search_space"] for s in stats]) / search_space
+            )
             self.job_stats = {
                 "search_space": search_space,
                 "variance": variance,
