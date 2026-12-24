@@ -64,11 +64,14 @@ def _shrink_split_to_mask(
     data_3D: tuple[tuple[tuple[int, int], tuple[int, int]], ...],
     mask: npt.NDArray[bool],
     overhang: tuple[int, int, int],
+    template_shape: tuple[int, int, int],
 ) -> tuple[tuple[tuple[int, int], tuple[int, int]], ...]:
     """Shrink a subvolume of a split search to the positions of interest in a tomogram
     mask: the unique data points become the bounding box of the mask inside them, and
     the data of the subvolume is that box extended by the overhang, without leaving
-    the data the subvolume had.
+    the data the subvolume had. The data is kept at least the size of the template
+    (or of the data the subvolume had, if that was smaller), as the template needs to
+    fit in it.
 
     Parameters
     ----------
@@ -82,6 +85,8 @@ def _shrink_split_to_mask(
     overhang: tuple[int, int, int]
         overhang needed between the unique data points and the end of the data,
         along each axis
+    template_shape: tuple[int, int, int]
+        shape of the template
 
     Returns
     -------
@@ -98,11 +103,13 @@ def _shrink_split_to_mask(
         )
         # The data only ended closer than the overhang to the unique data points at
         # the borders of the search volume, the same holds after shrinking
-        new_data = (
-            max(data_start, new_unique[0] - overhang[axis]),
-            min(data_end, new_unique[1] + overhang[axis]),
-        )
-        shrunk.append((new_data, new_unique))
+        new_start = max(data_start, new_unique[0] - overhang[axis])
+        new_end = min(data_end, new_unique[1] + overhang[axis])
+        # At such a border the data can end up smaller than the template: extend it
+        # away from the border
+        new_end = min(data_end, max(new_end, new_start + template_shape[axis]))
+        new_start = max(data_start, min(new_start, new_end - template_shape[axis]))
+        shrunk.append(((new_start, new_end), new_unique))
     return tuple(shrunk)
 
 
@@ -976,7 +983,9 @@ class TMJob:
                     continue
                 # Only positions inside the mask need a score, the rest of the
                 # subvolume does not have to be searched
-                data_3D = _shrink_split_to_mask(data_3D, unique_mask, overhang)
+                data_3D = _shrink_split_to_mask(
+                    data_3D, unique_mask, overhang, self.template_shape
+                )
 
             search_origin = tuple(
                 data_3D[d][0][0] + self.search_origin[d] for d in range(3)

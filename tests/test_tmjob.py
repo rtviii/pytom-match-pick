@@ -1045,23 +1045,34 @@ class TestTMJob(unittest.TestCase):
         )
 
         # A subvolume at the border of the search volume has no data to extend into:
-        # the mask has values in [95:, :3, 30:50]
+        # the mask has values in [95:, :3, 30:50]. Along x and y the mask with its
+        # overhang is smaller than the template, so the data is extended away from
+        # the border to fit the template.
         tomogram_mask_edge = np.zeros(TOMO_SHAPE, dtype=np.float32)
         tomogram_mask_edge[95:, :3, 30:50] = 1
         write_mrc(TEST_TOMOGRAM_MASK_EDGE, tomogram_mask_edge, 1.0)
         job = self.job.copy()
         job.tomogram_mask = TEST_TOMOGRAM_MASK_EDGE
         sub_jobs = job.split_volume_search((2, 1, 1))
-        job.clear_filtered_tomogram()
         self.assertEqual(len(sub_jobs), 1)
         sub_job = sub_jobs[0]
-        self.assertEqual(sub_job.search_origin, (95 - overhang, 0, 30 - overhang))
         self.assertEqual(
-            sub_job.search_size, (5 + overhang, 3 + overhang, 20 + 2 * overhang)
+            sub_job.search_origin, (TOMO_SHAPE[0] - TEMPLATE_SIZE, 0, 30 - overhang)
+        )
+        self.assertEqual(
+            sub_job.search_size, (TEMPLATE_SIZE, TEMPLATE_SIZE, 20 + 2 * overhang)
         )
         self.assertEqual(sub_job.whole_start, (95, 0, 30))
-        self.assertEqual(sub_job.sub_start, (overhang, 0, overhang))
+        self.assertEqual(
+            sub_job.sub_start, (95 - (TOMO_SHAPE[0] - TEMPLATE_SIZE), 0, overhang)
+        )
         self.assertEqual(sub_job.sub_step, (5, 3, 20))
+        # and it can be searched
+        sub_job.start_job(0)
+        score, _ = job.merge_sub_jobs()
+        job.clear_filtered_tomogram()
+        self.assertTrue(np.isfinite(score[tomogram_mask_edge > 0]).all())
+        self.assertEqual(np.isfinite(score).sum(), 5 * 3 * 20)
 
     def test_tomogram_mask_search_box(self):
         # Without search ranges only the bounding box of the tomogram mask is
